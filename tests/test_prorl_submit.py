@@ -172,3 +172,113 @@ def test_poll_unexpected_status_raises(monkeypatch) -> None:
     monkeypatch.setattr(submit, "_get_json", lambda url, timeout=30.0: {"status": ""})
     with pytest.raises(RuntimeError, match="unexpected status"):
         submit.poll_task("http://x", "t1", interval=0, max_wait=5)
+
+
+def _status(*rewards: float | None) -> dict:
+    """A completed TaskStatus whose sessions carry the given final rewards."""
+    sessions = []
+    for reward in rewards:
+        traces = [] if reward is None else [{"reward": reward}]
+        sessions.append({"trajectory": {"traces": traces}})
+    return {"status": "completed", "sessions": sessions}
+
+
+def test_summarize_rewards_reports_every_session() -> None:
+    summary = submit.summarize_rewards(_status(1.0, 0.5, 0.0), requested_samples=3)
+    assert summary["requested_samples"] == 3
+    assert summary["num_sessions"] == 3
+    assert summary["sessions_with_reward"] == 3
+    assert summary["sessions_missing_reward"] == 0
+    assert summary["rewards"] == [1.0, 0.5, 0.0]
+    assert summary["mean_reward"] == pytest.approx(0.5)
+    assert summary["mean_reward_complete"] == pytest.approx(0.5)
+
+
+def test_summarize_rewards_keeps_missing_sessions_out_of_the_mean() -> None:
+    summary = submit.summarize_rewards(_status(1.0, None, 0.5), requested_samples=3)
+    assert summary["num_sessions"] == 3
+    assert summary["sessions_with_reward"] == 2
+    assert summary["sessions_missing_reward"] == 1
+    # The mean is over rewarded sessions only, and the complete mean is
+    # invalid rather than treating the missing session as a zero reward.
+    assert summary["mean_reward"] == pytest.approx(0.75)
+    assert summary["mean_reward_complete"] is None
+
+
+def test_summarize_rewards_without_any_reward() -> None:
+    summary = submit.summarize_rewards(_status(None, None), requested_samples=2)
+    assert summary["sessions_with_reward"] == 0
+    assert summary["sessions_missing_reward"] == 2
+    assert summary["mean_reward"] is None
+    assert summary["mean_reward_complete"] is None
+
+
+def test_main_fails_when_no_session_is_rewarded(
+    one_case, monkeypatch, capsys, tmp_path: Path
+) -> None:
+    task_dir, _ = one_case
+    monkeypatch.setattr(submit, "submit_task", lambda *a, **k: "t1")
+    monkeypatch.setattr(submit, "poll_task", lambda *a, **k: _status(None, None))
+    rc = submit.main(
+        [
+            "--task",
+            task_dir.name,
+            "--staging-dir",
+            str(tmp_path / "stage"),
+            "--num-samples",
+            "2",
+        ]
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "no session reward" in captured.err.lower()
+    assert captured.out == ""
+
+
+def test_main_reports_partial_rewards(
+    one_case, monkeypatch, capsys, tmp_path: Path
+) -> None:
+    task_dir, _ = one_case
+    monkeypatch.setattr(submit, "submit_task", lambda *a, **k: "t1")
+    monkeypatch.setattr(submit, "poll_task", lambda *a, **k: _status(1.0, None, 0.5))
+    rc = submit.main(
+        [
+            "--task",
+            task_dir.name,
+            "--staging-dir",
+            str(tmp_path / "stage"),
+            "--num-samples",
+            "3",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["requested_samples"] == 3
+    assert report["num_sessions"] == 3
+    assert report["sessions_with_reward"] == 2
+    assert report["sessions_missing_reward"] == 1
+    assert report["mean_reward"] == pytest.approx(0.75)
+    assert report["mean_reward_complete"] is None
+
+
+def test_main_allow_unrewarded_keeps_the_old_report(
+    one_case, monkeypatch, capsys, tmp_path: Path
+) -> None:
+    task_dir, _ = one_case
+    monkeypatch.setattr(submit, "submit_task", lambda *a, **k: "t1")
+    monkeypatch.setattr(submit, "poll_task", lambda *a, **k: _status(None))
+    rc = submit.main(
+        [
+            "--task",
+            task_dir.name,
+            "--staging-dir",
+            str(tmp_path / "stage"),
+            "--num-samples",
+            "1",
+            "--allow-unrewarded",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["sessions_with_reward"] == 0
+    assert report["mean_reward"] is None

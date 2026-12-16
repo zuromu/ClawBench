@@ -217,15 +217,46 @@ def poll_task(
         waited += interval
 
 
-def extract_rewards(status: dict[str, Any]) -> list[float]:
-    """Pull per-session final-trace rewards out of a completed TaskStatus."""
+def summarize_rewards(
+    status: dict[str, Any], requested_samples: int | None = None
+) -> dict[str, Any]:
+    """Summarize per-session final-trace rewards from a completed TaskStatus.
+
+    Sessions without a final reward stay in ``num_sessions`` and
+    ``sessions_missing_reward`` instead of silently shrinking the denominator.
+    ``mean_reward`` is the mean over rewarded sessions only.
+    ``mean_reward_complete`` is that mean only when every requested session
+    came back rewarded, and ``None`` otherwise: a missing reward is invalid, not
+    a zero reward.
+    """
+    sessions = status.get("sessions", []) or []
     rewards: list[float] = []
-    for session in status.get("sessions", []) or []:
+    for session in sessions:
         traj = session.get("trajectory") or {}
         traces = traj.get("traces") or []
         if traces and traces[-1].get("reward") is not None:
             rewards.append(float(traces[-1]["reward"]))
-    return rewards
+    missing = len(sessions) - len(rewards)
+    mean_reward = sum(rewards) / len(rewards) if rewards else None
+    complete = (
+        requested_samples is not None
+        and len(sessions) == requested_samples
+        and missing == 0
+    )
+    return {
+        "requested_samples": requested_samples,
+        "num_sessions": len(sessions),
+        "sessions_with_reward": len(rewards),
+        "sessions_missing_reward": missing,
+        "rewards": rewards,
+        "mean_reward": mean_reward,
+        "mean_reward_complete": mean_reward if complete else None,
+    }
+
+
+def extract_rewards(status: dict[str, Any]) -> list[float]:
+    """Pull per-session final-trace rewards out of a completed TaskStatus."""
+    return summarize_rewards(status)["rewards"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -287,6 +318,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Where to stage the task (default: temp)",
+    )
+    p.add_argument(
+        "--allow-unrewarded",
+        action="store_true",
+        help="Report a completed rollout that produced no session reward instead "
+        "of exiting nonzero",
     )
     p.add_argument(
         "--dry-run",
@@ -380,16 +417,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: rollout failed: {e}", file=sys.stderr)
             return 1
 
-        rewards = extract_rewards(status)
-        mean = sum(rewards) / len(rewards) if rewards else 0.0
+        summary = summarize_rewards(status, args.num_samples)
+        if not summary["rewards"] and not args.allow_unrewarded:
+            print(
+                "ERROR: completed rollout returned no session reward; pass "
+                "--allow-unrewarded to report it anyway",
+                file=sys.stderr,
+            )
+            return 1
         print(
             json.dumps(
                 {
                     "task": task_dir.name,
                     "status": status.get("status"),
-                    "num_sessions": len(rewards),
-                    "rewards": rewards,
-                    "mean_reward": mean,
+                    **summary,
                 },
                 indent=2,
             )

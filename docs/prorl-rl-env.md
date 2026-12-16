@@ -77,6 +77,12 @@ they are **independent of** the policy endpoint (never `$OPENAI_BASE_URL`).
 3. `POST /rollout/task/submit` → poll `GET /rollout/task/{id}` → read
    `sessions[].trajectory.traces[-1].reward`.
 
+The submit report lists the requested samples, the sessions returned, the
+sessions with and without a reward, the mean over rewarded sessions, and
+`mean_reward_complete` (that mean only when every requested session came back
+rewarded, `null` otherwise). A completed rollout that produced no reward exits
+nonzero; `--allow-unrewarded` reports it anyway.
+
 ### Correctness guard: keep the judge off the policy proxy
 
 `run-prorl.sh` points **only the policy model** at `$OPENAI_BASE_URL`. The
