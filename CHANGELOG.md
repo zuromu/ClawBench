@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - `clawbench-rescore` retries malformed judge caches, writes replacement verdicts atomically, and reports incomplete rescoring as an error.
+- The lenient judge uses the strict judge's 4096-token budget instead of 800, retries once with more room when the reply is empty or cut off, and reports `truncated: finish_reason=...` / `empty_reply` instead of `error: null`.
 
 ## [v0.11.0]
 ### Added

@@ -33,6 +33,16 @@ from typing import Any
 from clawbench.runner.judge import _coerce_match
 
 
+# Reasoning judges spend hidden tokens before they write the JSON verdict, so
+# the budget must leave room for the reasoning plus the verdict. judge.py uses
+# the same 4096; 800 was used up by reasoning alone (#512).
+JUDGE_MAX_TOKENS = 4096
+# One retry with more room when the reply hit the cap before a verdict.
+JUDGE_RETRY_MAX_TOKENS = 16384
+# finish_reason / stop_reason values that mean "stopped at max_tokens".
+TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
+
 JUDGE_SYSTEM = """You are a lenient evaluator for a web-agent benchmark.
 
 A user gave a natural-language INSTRUCTION to an autonomous browser agent.
@@ -104,7 +114,13 @@ def _post_json(
         return json.loads(resp.read())
 
 
-def _call_openai_chat(model_cfg: dict, model_name: str, system: str, user: str) -> str:
+def _call_openai_chat(
+    model_cfg: dict,
+    model_name: str,
+    system: str,
+    user: str,
+    max_tokens: int = JUDGE_MAX_TOKENS,
+) -> tuple[str, str | None]:
     url = f"{model_cfg['base_url'].rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {model_cfg['api_key']}"}
     payload = {
@@ -113,16 +129,21 @@ def _call_openai_chat(model_cfg: dict, model_name: str, system: str, user: str) 
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "max_tokens": 800,
+        "max_tokens": max_tokens,
         "temperature": 0.0,
     }
     resp = _post_json(url, headers, payload)
-    return resp["choices"][0]["message"]["content"]
+    choice = resp["choices"][0]
+    return (choice["message"].get("content") or ""), choice.get("finish_reason")
 
 
 def _call_anthropic_messages(
-    model_cfg: dict, model_name: str, system: str, user: str
-) -> str:
+    model_cfg: dict,
+    model_name: str,
+    system: str,
+    user: str,
+    max_tokens: int = JUDGE_MAX_TOKENS,
+) -> tuple[str, str | None]:
     base = model_cfg.get("base_url", "https://api.anthropic.com").rstrip("/")
     url = f"{base}/v1/messages"
     headers = {
@@ -133,16 +154,17 @@ def _call_anthropic_messages(
         "model": model_name,
         "system": system,
         "messages": [{"role": "user", "content": user}],
-        "max_tokens": 800,
+        "max_tokens": max_tokens,
         "temperature": 0.0,
     }
     resp = _post_json(url, headers, payload)
     content = resp.get("content", [])
-    return "".join(
+    text = "".join(
         b.get("text", "")
         for b in content
         if isinstance(b, dict) and b.get("type") == "text"
     )
+    return text, resp.get("stop_reason")
 
 
 def _parse_verdict(raw: str) -> tuple[bool | None, str]:
@@ -182,19 +204,32 @@ def judge_request(
     user = _build_user_msg(instruction, intercept)
     api_type = model_cfg.get("api_type", "openai-completions")
     raw = ""
+    finish: str | None = None
     err = None
+    max_tokens = JUDGE_MAX_TOKENS
     for attempt in range(3):
         try:
             if api_type in ("openai-completions", "openai-responses"):
-                raw = _call_openai_chat(model_cfg, judge_model_name, system, user)
+                raw, finish = _call_openai_chat(
+                    model_cfg, judge_model_name, system, user, max_tokens
+                )
             elif api_type == "anthropic-messages":
-                raw = _call_anthropic_messages(
-                    model_cfg, judge_model_name, system, user
+                raw, finish = _call_anthropic_messages(
+                    model_cfg, judge_model_name, system, user, max_tokens
                 )
             else:
                 raise NotImplementedError(
                     f"judge_llm: unsupported api_type {api_type!r}"
                 )
+            err = None
+            if (finish in TRUNCATED_FINISH_REASONS or not raw) and (
+                max_tokens < JUDGE_RETRY_MAX_TOKENS
+            ):
+                # Empty or cut-off reply: the verdict may just not fit, so
+                # retry once with more room before reporting it.
+                max_tokens = JUDGE_RETRY_MAX_TOKENS
+                finish = None
+                continue
             break
         except urllib.error.HTTPError as e:
             err = f"http_{e.code}"
@@ -205,6 +240,10 @@ def judge_request(
         except Exception as e:
             err = f"err_{type(e).__name__}: {e}"
             break
+    if finish in TRUNCATED_FINISH_REASONS:
+        err = f"truncated: finish_reason={finish}"
+    elif not raw and err is None:
+        err = "empty_reply"
     if not raw:
         return {
             "match": None,
@@ -220,5 +259,6 @@ def judge_request(
         "reason": reason,
         "judge_model": judge_model_name,
         "raw": raw[:500],
+        "error": err,
         "rubric": "lenient",
     }
