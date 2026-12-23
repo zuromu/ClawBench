@@ -15,6 +15,7 @@ from clawbench.runner.run_support.browser_runtime import (
     BrowserRuntimeError,
     make_browser_runtime_provider,
 )
+from clawbench.runner.run_support.browser_runtime import providers as providers_module
 from clawbench.runner.run_support.browser_runtime.providers import (
     BrowserbaseRuntimeProvider,
     BrowserSession,
@@ -429,6 +430,138 @@ def test_kernel_session_replay_and_cleanup(
         "DELETE",
         "https://api.onkernel.com/browsers/browser_123",
     )
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(0.0, seconds)
+
+
+class _KernelReplayFake:
+    """Serve the Kernel stop/list/download endpoints with scripted responses."""
+
+    def __init__(
+        self,
+        *,
+        list_responses: list[object],
+        download_responses: list[_FakeResponse],
+    ) -> None:
+        self.list_responses = list(list_responses)
+        self.download_responses = list(download_responses)
+        self.download_calls = 0
+
+    def __call__(self, request: urllib.request.Request, timeout: int) -> _FakeResponse:
+        assert request.headers["Authorization"] == "Bearer kernel-secret"
+        url = request.full_url
+        if url.endswith("/replays/replay_123/stop"):
+            return _FakeResponse(b"")
+        if url.endswith("/browsers/browser_123/replays"):
+            return _FakeResponse(self.list_responses.pop(0))
+        if url.endswith("/replays/replay_123"):
+            self.download_calls += 1
+            return self.download_responses.pop(0)
+        raise AssertionError(f"unexpected request: {url}")
+
+
+def _kernel_session() -> BrowserSession:
+    return BrowserSession(
+        provider="kernel",
+        cdp_url="wss://proxy.onkernel.test/cdp?jwt=cdp-secret",
+        mode="remote",
+        session_id="browser_123",
+        metadata={"replay_id": "replay_123"},
+        recording_mode="provider-download",
+    )
+
+
+def test_kernel_replay_download_gets_its_own_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(providers_module, "time", clock)
+    processing = [[{"replay_id": "replay_123", "finished_at": None}]]
+    finished = [[{"replay_id": "replay_123", "finished_at": "2026-08-18T12:00:00Z"}]]
+    fake = _KernelReplayFake(
+        list_responses=[*processing * 9, *finished],
+        download_responses=[
+            _FakeResponse(b"", status=202, headers={"Retry-After": "5"}),
+            _FakeResponse(b"", status=202, headers={"Retry-After": "5"}),
+            _FakeResponse(b"mp4-data"),
+        ],
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    provider = KernelRuntimeProvider(
+        api_key="kernel-secret",
+        options={},
+        replay_poll_interval_s=1,
+        replay_poll_timeout_s=10,
+    )
+    session = _kernel_session()
+
+    provider.finalize(session, tmp_path)
+
+    assert (tmp_path / "data" / "recording.mp4").read_bytes() == b"mp4-data"
+    assert session.metadata["replay_processing_s"] == pytest.approx(9.0)
+    assert session.metadata["replay_download_s"] == pytest.approx(10.0)
+    metadata = session.to_metadata()["metadata"]
+    assert metadata["replay_processing_s"] == pytest.approx(9.0)
+    assert metadata["replay_download_s"] == pytest.approx(10.0)
+
+
+def test_kernel_replay_processing_timeout_is_reported_as_processing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(providers_module, "time", clock)
+    processing = [[{"replay_id": "replay_123", "finished_at": None}]]
+    fake = _KernelReplayFake(list_responses=processing * 20, download_responses=[])
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    provider = KernelRuntimeProvider(
+        api_key="kernel-secret",
+        options={},
+        replay_poll_interval_s=1,
+        replay_poll_timeout_s=10,
+    )
+
+    with pytest.raises(BrowserRuntimeError, match="processing"):
+        provider.finalize(_kernel_session(), tmp_path)
+
+
+def test_kernel_replay_retry_after_beyond_download_budget_is_a_download_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr(providers_module, "time", clock)
+    finished = [[{"replay_id": "replay_123", "finished_at": "2026-08-18T12:00:00Z"}]]
+    fake = _KernelReplayFake(
+        list_responses=finished,
+        download_responses=[
+            _FakeResponse(b"", status=202, headers={"Retry-After": "60"})
+            for _ in range(5)
+        ],
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    provider = KernelRuntimeProvider(
+        api_key="kernel-secret",
+        options={},
+        replay_poll_interval_s=1,
+        replay_poll_timeout_s=10,
+        replay_download_timeout_s=2,
+    )
+
+    with pytest.raises(BrowserRuntimeError, match="download.*Retry-After 60"):
+        provider.finalize(_kernel_session(), tmp_path)
+
+    assert fake.download_calls == 1
 
 
 def test_kernel_factory_honors_base_url() -> None:

@@ -443,6 +443,7 @@ class KernelRuntimeProvider:
         api_url: str = _KERNEL_API_URL,
         replay_poll_interval_s: float = 1,
         replay_poll_timeout_s: float = 300,
+        replay_download_timeout_s: float = 300,
     ) -> None:
         unknown = sorted(set(options) - _KERNEL_ALLOWED_OPTIONS)
         if unknown:
@@ -470,6 +471,7 @@ class KernelRuntimeProvider:
         self.api_url = api_url.rstrip("/")
         self.replay_poll_interval_s = replay_poll_interval_s
         self.replay_poll_timeout_s = replay_poll_timeout_s
+        self.replay_download_timeout_s = replay_download_timeout_s
 
     def _request_response(
         self,
@@ -669,55 +671,75 @@ class KernelRuntimeProvider:
 
         try:
             self._stop_replay(session.session_id, replay_id)
-            deadline = time.monotonic() + self.replay_poll_timeout_s
-            while True:
-                replays = self._request_json(
-                    "GET", f"/browsers/{session.session_id}/replays"
-                )
-                if not isinstance(replays, list):
-                    raise _KernelApiError(
-                        "Kernel replay list response was not a JSON array"
+            processing_started = time.monotonic()
+            processing_deadline = processing_started + self.replay_poll_timeout_s
+            try:
+                while True:
+                    replays = self._request_json(
+                        "GET", f"/browsers/{session.session_id}/replays"
                     )
-                matching = next(
-                    (
-                        replay
-                        for replay in replays
-                        if isinstance(replay, dict)
-                        and replay.get("replay_id") == replay_id
-                    ),
-                    None,
-                )
-                if matching and matching.get("finished_at"):
-                    break
-                if time.monotonic() >= deadline:
-                    raise _KernelApiError(
-                        "Kernel replay did not finish processing before timeout"
+                    if not isinstance(replays, list):
+                        raise _KernelApiError(
+                            "Kernel replay list response was not a JSON array"
+                        )
+                    matching = next(
+                        (
+                            replay
+                            for replay in replays
+                            if isinstance(replay, dict)
+                            and replay.get("replay_id") == replay_id
+                        ),
+                        None,
                     )
-                time.sleep(self.replay_poll_interval_s)
+                    if matching and matching.get("finished_at"):
+                        break
+                    if time.monotonic() >= processing_deadline:
+                        raise _KernelApiError(
+                            "Kernel replay did not finish processing before timeout"
+                        )
+                    time.sleep(self.replay_poll_interval_s)
+            finally:
+                session.metadata["replay_processing_s"] = round(
+                    time.monotonic() - processing_started, 3
+                )
 
-            while True:
-                status, headers, recording = self._request_response(
-                    "GET",
-                    f"/browsers/{session.session_id}/replays/{replay_id}",
-                    accept="video/mp4",
-                )
-                if status != 202:
-                    break
-                if time.monotonic() >= deadline:
-                    raise _KernelApiError(
-                        "Kernel replay did not finish downloading before timeout"
+            download_started = time.monotonic()
+            download_deadline = download_started + self.replay_download_timeout_s
+            try:
+                while True:
+                    status, headers, recording = self._request_response(
+                        "GET",
+                        f"/browsers/{session.session_id}/replays/{replay_id}",
+                        accept="video/mp4",
                     )
-                retry_after: str | None = (
-                    headers.get("Retry-After") if headers else None
-                )
-                if retry_after is None:
-                    delay = self.replay_poll_interval_s
-                else:
-                    try:
-                        delay = float(retry_after)
-                    except ValueError:
+                    if status != 202:
+                        break
+                    if time.monotonic() >= download_deadline:
+                        raise _KernelApiError(
+                            "Kernel replay did not finish downloading before timeout"
+                        )
+                    retry_after: str | None = (
+                        headers.get("Retry-After") if headers else None
+                    )
+                    if retry_after is None:
                         delay = self.replay_poll_interval_s
-                time.sleep(min(max(0, delay), max(0, deadline - time.monotonic())))
+                    else:
+                        try:
+                            delay = float(retry_after)
+                        except ValueError:
+                            delay = self.replay_poll_interval_s
+                    remaining = max(0.0, download_deadline - time.monotonic())
+                    if retry_after is not None and delay > remaining:
+                        raise _KernelApiError(
+                            "Kernel replay download did not finish before timeout: "
+                            f"Retry-After {delay:g}s exceeds the {remaining:.1f}s "
+                            "left in the download budget"
+                        )
+                    time.sleep(min(max(0, delay), remaining))
+            finally:
+                session.metadata["replay_download_s"] = round(
+                    time.monotonic() - download_started, 3
+                )
             if status != 200:
                 raise _KernelApiError(f"Kernel replay download returned HTTP {status}")
             if not recording:
