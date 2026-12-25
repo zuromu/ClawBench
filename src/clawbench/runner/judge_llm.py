@@ -104,7 +104,9 @@ def _post_json(
         return json.loads(resp.read())
 
 
-def _call_openai_chat(model_cfg: dict, model_name: str, system: str, user: str) -> str:
+def _call_openai_chat(
+    model_cfg: dict, model_name: str, system: str, user: str
+) -> tuple[str, str | None]:
     url = f"{model_cfg['base_url'].rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {model_cfg['api_key']}"}
     payload = {
@@ -113,16 +115,18 @@ def _call_openai_chat(model_cfg: dict, model_name: str, system: str, user: str) 
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "max_tokens": 800,
+        "max_tokens": 4096,
         "temperature": 0.0,
     }
     resp = _post_json(url, headers, payload)
-    return resp["choices"][0]["message"]["content"]
+    choice = (resp.get("choices") or [{}])[0]
+    content = (choice.get("message") or {}).get("content") or ""
+    return content, choice.get("finish_reason")
 
 
 def _call_anthropic_messages(
     model_cfg: dict, model_name: str, system: str, user: str
-) -> str:
+) -> tuple[str, str | None]:
     base = model_cfg.get("base_url", "https://api.anthropic.com").rstrip("/")
     url = f"{base}/v1/messages"
     headers = {
@@ -133,16 +137,17 @@ def _call_anthropic_messages(
         "model": model_name,
         "system": system,
         "messages": [{"role": "user", "content": user}],
-        "max_tokens": 800,
+        "max_tokens": 4096,
         "temperature": 0.0,
     }
     resp = _post_json(url, headers, payload)
     content = resp.get("content", [])
-    return "".join(
+    text = "".join(
         b.get("text", "")
         for b in content
         if isinstance(b, dict) and b.get("type") == "text"
     )
+    return text, resp.get("stop_reason")
 
 
 def _parse_verdict(raw: str) -> tuple[bool | None, str]:
@@ -182,13 +187,16 @@ def judge_request(
     user = _build_user_msg(instruction, intercept)
     api_type = model_cfg.get("api_type", "openai-completions")
     raw = ""
+    finish_reason = None
     err = None
     for attempt in range(3):
         try:
             if api_type in ("openai-completions", "openai-responses"):
-                raw = _call_openai_chat(model_cfg, judge_model_name, system, user)
+                raw, finish_reason = _call_openai_chat(
+                    model_cfg, judge_model_name, system, user
+                )
             elif api_type == "anthropic-messages":
-                raw = _call_anthropic_messages(
+                raw, finish_reason = _call_anthropic_messages(
                     model_cfg, judge_model_name, system, user
                 )
             else:
@@ -206,6 +214,8 @@ def judge_request(
             err = f"err_{type(e).__name__}: {e}"
             break
     if not raw:
+        if err is None and finish_reason in ("length", "max_tokens"):
+            err = f"truncated: finish_reason={finish_reason}"
         return {
             "match": None,
             "reason": "",

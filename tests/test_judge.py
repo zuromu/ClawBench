@@ -108,3 +108,29 @@ def test_lenient_judge_parse_verdict_is_tri_state(
 def test_coerce_match_rejects_non_verdict_types() -> None:
     for value in (1, 0, [], {}, None, "  "):
         assert judge._coerce_match(value) is None
+
+
+def test_lenient_judge_uses_large_budget_and_reports_truncation(monkeypatch) -> None:
+    seen = {}
+
+    def fake_post(url, headers, payload, timeout=60):
+        seen["payload"] = payload
+        return {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+
+    monkeypatch.setattr(judge_llm, "_post_json", fake_post)
+    cfg = {
+        "base_url": "https://judge.example/v1",
+        "api_key": "k",
+        "api_type": "openai-completions",
+    }
+    r = judge_llm.judge_request(
+        cfg,
+        "deepseek/deepseek-v4-pro",
+        "do the thing",
+        {"request": {"url": "https://example.com", "method": "POST", "body": {}}},
+    )
+
+    assert seen["payload"]["max_tokens"] == 4096
+    assert r["match"] is None
+    assert r["raw"] == ""
+    assert r["error"] == "truncated: finish_reason=length"
